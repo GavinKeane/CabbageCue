@@ -81,7 +81,7 @@ class MainRow:
     redact: bool
     timestamp: Optional[str]        # 'HH:MM:SS' when synced, ' ' for unsynced LN, None for PG
     temp: str                       # 'PG' or 'LN'
-    text: str                       # Exact original line text (preserving leading spaces/line numbers)
+    text: str                       # Clean original line text without margin wall-clock timestamps
     native: Optional[str] = None
 
 
@@ -244,23 +244,95 @@ def expand_token_to_spoken_words(raw_token: str) -> List[str]:
     return []
 
 
+def strip_parentheticals_stateful(text: str, in_paren: bool, open_lines: int) -> Tuple[str, bool, int]:
+    """
+    Strips court-reporter parenthetical notes `( ... )` and bracketed notes `[sic]` / `[inaudible]`,
+    including parentheticals that wrap across up to 4 consecutive lines.
+    """
+    # Strip single-line square-bracket reporter tags like [sic], [phonetic], [inaudible]
+    text = re.sub(r"\[[^\]]{1,60}\]", " ", text)
+
+    out_chars = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if not in_paren:
+            if ch == "(":
+                in_paren = True
+                open_lines = 1
+            else:
+                out_chars.append(ch)
+        else:
+            if ch == ")":
+                in_paren = False
+                open_lines = 0
+        i += 1
+
+    # Safety valve: if a typo left an unclosed '(' for more than 4 lines, auto-close it
+    if in_paren:
+        open_lines += 1
+        if open_lines > 4:
+            in_paren = False
+            open_lines = 0
+
+    return "".join(out_chars), in_paren, open_lines
+
+
 def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[WordToken], int, int]:
+    """
+    Parses legal ASCII transcripts while cleanly stripping margin wall-clock timestamps
+    (both `09:14:22  1  Q.` and `1  09:14:22  Q.`), speaker tags, Q/A markers, and parentheticals.
+    """
     raw_lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
 
     page_re = re.compile(r"^\s*(?:Page\s+)?(\d{1,4})\s*$", re.IGNORECASE)
-    line_re = re.compile(r"^(\s*(\d{1,2})\b(.*)$)")
-    qa_re = re.compile(r"^(Q\.?|A\.?|QUESTION:?|ANSWER:?)\s+(.*)$", re.IGNORECASE)
-    speaker_re = re.compile(
-        r"^\s*((?:MR\.|MS\.|MRS\.|DR\.|THE\s+WITNESS|THE\s+VIDEOGRAPHER|THE\s+COURT|THE\s+REPORTER|BY\s+MR\.|BY\s+MS\.)[A-Z\s\.\-]{1,35}):\s*(.*)$"
+
+    # Detect whether this transcript uses post-line-number HH:MM (without seconds) on most lines
+    post_hhmm_hits = sum(
+        1 for ln in raw_lines[:400]
+        if re.match(r"^\s*\d{1,2}\s+\d{2}:\d{2}\s+\S", ln)
     )
-    paren_re = re.compile(
-        r"\((?:[^)]*?(?:off the record|recess|marked|exhibit|playing|concluded|stenographically)[^)]*?)\)",
-        re.IGNORECASE
+    use_post_hhmm = post_hhmm_hits > 25
+
+    # Pre-line timestamp (left of line number): can safely match both HH:MM:SS and HH:MM
+    ts_pre = r"\[?\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*[AaPp]\.?[Mm]\.?)?\]?"
+    # Post-line timestamp (right of line number): matches HH:MM:SS (or HH:MM only if file-wide format)
+    ts_post = (
+        r"\[?\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*[AaPp]\.?[Mm]\.?)?\]?"
+        if use_post_hhmm
+        else r"\[?\d{1,2}:\d{2}:\d{2}(?:\.\d+)?(?:\s*[AaPp]\.?[Mm]\.?)?\]?"
+    )
+
+    margin_line_re = re.compile(
+        rf"^(?P<indent>\s*)(?:(?P<ts1>{ts_pre})\s+)?(?P<lnum>\d{{1,2}})(?:\s+(?P<ts2>{ts_post}))?(?P<rest>\s+.*|\s*)$"
+    )
+
+    # Matches any stray 6-digit HH:MM:SS wall-clock timestamp anywhere else on the line
+    inline_hhmmss_re = re.compile(r"\[?\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?(?:\s*[AaPp]\.?[Mm]\.?)?\]?")
+
+    # Matches Q., A., Q, A (including standalone Q. / A. at end of line, and optional 'Q. (By Mr. Smith)')
+    qa_re = re.compile(r"^(?:Q\.?|A\.?|QUESTION:?|ANSWER:?)(?:\s+|$)(.*)$", re.IGNORECASE)
+
+    # Matches court reporter speaker labels & colloquy headers
+    speaker_re = re.compile(
+        r"^\s*(?:(?:BY\s+)?(?:MR\.|MS\.|MRS\.|DR\.|ATTORNEY|COUNSEL)[A-Z\s\.\-']{1,35}|"
+        r"THE\s+(?:WITNESS|VIDEOGRAPHER|COURT(?:\s+REPORTER)?|REPORTER|STENOGRAPHER|CLERK|INTERPRETER)|"
+        r"VIDEOGRAPHER|COURT\s+REPORTER|WITNESS)\s*:\s*(.*)$",
+        re.IGNORECASE,
+    )
+
+    # Matches non-spoken reporter section headers like 'EXAMINATION', 'INDEX', 'MORNING SESSION'
+    header_only_re = re.compile(
+        r"^(?:(?:DIRECT|CROSS|REDIRECT|RECROSS|FURTHER)?\s*EXAMINATION(?:\s+BY.*)?|"
+        r"(?:MORNING|AFTERNOON|EVENING)\s+SESSION|PROCEEDINGS|STIPULATIONS|APPEARANCES|INDEX)$",
+        re.IGNORECASE,
     )
 
     current_page = 1
     max_page = 1
     max_line_per_page = 25
+    in_paren = False
+    paren_lines_open = 0
 
     main_rows: List[MainRow] = []
     word_tokens: List[WordToken] = []
@@ -274,6 +346,7 @@ def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[Wor
         if not stripped:
             continue
 
+        # 1. Detect Page Header line (Temp = 'PG', LineNum = 0)
         m_page = page_re.match(stripped)
         if m_page and int(m_page.group(1)) >= current_page:
             current_page = int(m_page.group(1))
@@ -295,13 +368,21 @@ def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[Wor
             )
             continue
 
-        m_line = line_re.match(clean_raw)
-        if m_line and 1 <= int(m_line.group(2)) <= 25:
-            line_num = int(m_line.group(2))
-            max_line_per_page = max(max_line_per_page, line_num)
-            content = m_line.group(3).strip()
-        else:
+        # 2. Detect numbered line 1..25 (stripping pre- or post-line margin timestamps)
+        m_line = margin_line_re.match(clean_raw)
+        if not m_line:
             continue
+
+        line_num = int(m_line.group("lnum"))
+        if not (1 <= line_num <= 25):
+            continue
+
+        max_line_per_page = max(max_line_per_page, line_num)
+        rest_raw = m_line.group("rest") or ""
+        content = rest_raw.strip()
+
+        # Build clean OnCue display text without margin wall-clock timestamps
+        display_text = f"{line_num:>12}{rest_raw}" if (m_line.group("ts1") or m_line.group("ts2")) else clean_raw
 
         row_counter += 1
         main_rows.append(
@@ -314,21 +395,44 @@ def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[Wor
                 redact=False,
                 timestamp=" ",
                 temp="LN",
-                text=clean_raw,
+                text=display_text,
                 native=None,
             )
         )
 
-        spoken_candidate = paren_re.sub(" ", content).strip()
+        if not content:
+            continue
 
+        # 3. Remove any stray HH:MM:SS timestamps and stateful parentheticals
+        spoken_candidate = inline_hhmmss_re.sub(" ", content)
+        spoken_candidate, in_paren, paren_lines_open = strip_parentheticals_stateful(
+            spoken_candidate, in_paren, paren_lines_open
+        )
+        spoken_candidate = spoken_candidate.strip()
+        if not spoken_candidate:
+            continue
+
+        # 4. Skip pure reporter section headers (e.g., 'EXAMINATION')
+        if header_only_re.match(spoken_candidate):
+            continue
+
+        # 5. Strip Speaker labels (e.g., 'THE VIDEOGRAPHER:', 'MR. SMITH:', 'BY MR. SMITH:')
         m_spk = speaker_re.match(spoken_candidate)
         if m_spk:
-            spoken_candidate = m_spk.group(2).strip()
+            spoken_candidate = m_spk.group(1).strip()
 
+        # 6. Strip Q. / A. markers (even if another speaker tag was stripped or Q. was followed by '(By Mr. X)')
         m_qa = qa_re.match(spoken_candidate)
         if m_qa:
-            spoken_candidate = m_qa.group(2).strip()
+            spoken_candidate = m_qa.group(1).strip()
+            m_spk2 = speaker_re.match(spoken_candidate)
+            if m_spk2:
+                spoken_candidate = m_spk2.group(1).strip()
 
+        if not spoken_candidate:
+            continue
+
+        # 7. Expand spoken words for acoustic matching
         for raw_w in spoken_candidate.split():
             subwords = expand_token_to_spoken_words(raw_w)
             if subwords:
@@ -425,7 +529,6 @@ def find_acoustic_start_anchor(
         ANCHOR_ASR_MODEL, dtype=dtype
     ).to(device)
 
-    # Read first `search_audio_sec` directly via standard library `wave` + `numpy`
     audio_np = load_16k_wav_numpy(wav_path, max_seconds=search_audio_sec)
 
     chunk_len = 16000 * 30
@@ -517,7 +620,7 @@ def find_acoustic_start_anchor(
 
 def _structural_fallback_anchor(word_tokens: List[WordToken]) -> int:
     for i, w in enumerate(word_tokens[:3000]):
-        if w.raw_word.upper().startswith(("VIDEOGRAPHER", "EXAMINATION", "MORNING", "AFTERNOON")):
+        if w.raw_word.upper().startswith(("MORNING", "AFTERNOON", "RECORD", "STATE")):
             return i
     return 0
 
@@ -538,7 +641,6 @@ def run_forced_alignment(
         dtype=dtype,
     )
 
-    # Load full 16kHz WAV directly via standard library `wave` + `numpy` (bypasses torchcodec!)
     audio_np = load_16k_wav_numpy(wav_path)
     if audio_offset_sec > 0.0:
         offset_samples = int(audio_offset_sec * 16000)
