@@ -7,6 +7,7 @@ import wave
 import difflib
 import sqlite3
 import argparse
+import statistics
 import subprocess
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -47,6 +48,11 @@ ABBREV_MAP = {
     "no": ["number"],
     "ex": ["exhibit"],
 }
+
+# Matches a candidate timestamp sitting at the right end of a line
+TRAILING_TS_RE = re.compile(
+    r"^(?P<prefix>.*?\S)?(?P<ws>[ \t|]+)(?P<ts>\[?\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*[AaPp]\.?[Mm]\.?)?\]?)\s*$"
+)
 
 
 @dataclass
@@ -249,7 +255,6 @@ def strip_parentheticals_stateful(text: str, in_paren: bool, open_lines: int) ->
     Strips court-reporter parenthetical notes `( ... )` and bracketed notes `[sic]` / `[inaudible]`,
     including parentheticals that wrap across up to 4 consecutive lines.
     """
-    # Strip single-line square-bracket reporter tags like [sic], [phonetic], [inaudible]
     text = re.sub(r"\[[^\]]{1,60}\]", " ", text)
 
     out_chars = []
@@ -268,7 +273,6 @@ def strip_parentheticals_stateful(text: str, in_paren: bool, open_lines: int) ->
                 open_lines = 0
         i += 1
 
-    # Safety valve: if a typo left an unclosed '(' for more than 4 lines, auto-close it
     if in_paren:
         open_lines += 1
         if open_lines > 4:
@@ -278,14 +282,94 @@ def strip_parentheticals_stateful(text: str, in_paren: bool, open_lines: int) ->
     return "".join(out_chars), in_paren, open_lines
 
 
+def detect_right_margin_column(raw_lines: List[str]) -> Optional[int]:
+    """
+    Pre-scans up to 800 lines to detect if the transcript places wall-clock timestamps
+    in a right-hand margin column (e.g., around col 55-75). Returns the median visual
+    column index if present, so even long lines with a 1-space gap get stripped cleanly.
+    """
+    col_hits = []
+    scanned = 0
+    for raw in raw_lines:
+        clean = raw.replace("\f", "")
+        if not clean.strip():
+            continue
+        scanned += 1
+        if scanned > 800:
+            break
+
+        m = TRAILING_TS_RE.match(clean)
+        if not m:
+            continue
+
+        prefix = m.group("prefix") or ""
+        ws = m.group("ws")
+        ts = m.group("ts")
+
+        # Require a line-number prefix on the line so we don't sample cover-page dates/times
+        if prefix and not re.match(r"^\s*(?:\[?\d{1,2}:\d{2}(?::\d{2})?\]?\s+)?\d{1,2}\b", prefix):
+            continue
+
+        ts_col = len((prefix + ws).expandtabs(8))
+        has_seconds = ts.count(":") == 2
+        has_wide_gap = len(ws) >= 2 or "\t" in ws or "|" in ws
+
+        if ts_col >= 40 and (has_seconds or has_wide_gap):
+            col_hits.append(ts_col)
+
+    if len(col_hits) >= 10:
+        return int(statistics.median(col_hits))
+    return None
+
+
+def strip_right_margin_timestamp(
+    rest_raw: str, base_col: int, right_col_anchor: Optional[int]
+) -> Tuple[str, bool]:
+    """
+    Safely strips a right-margin wall-clock timestamp from `rest_raw` while preserving
+    legitimate spoken times (e.g., 'arrived at 9:30' or wrapped '9:30' near left margin).
+    """
+    m = TRAILING_TS_RE.match(rest_raw)
+    if not m:
+        return rest_raw, False
+
+    prefix = m.group("prefix") or ""
+    ws = m.group("ws")
+    ts = m.group("ts")
+
+    ts_col = base_col + len((prefix + ws).expandtabs(8))
+    has_seconds = ts.count(":") == 2
+    is_delimited = ts.startswith("[") or "|" in ws or "\t" in ws
+    is_wide_right_col = len(ws) >= 2 and ts_col >= 40
+    is_anchored_col = right_col_anchor is not None and abs(ts_col - right_col_anchor) <= 5
+
+    if has_seconds or is_delimited or is_wide_right_col or is_anchored_col:
+        return prefix, True
+
+    return rest_raw, False
+
+
 def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[WordToken], int, int]:
     """
-    Parses legal ASCII transcripts while cleanly stripping margin wall-clock timestamps
-    (both `09:14:22  1  Q.` and `1  09:14:22  Q.`), speaker tags, Q/A markers, and parentheticals.
+    Parses legal ASCII transcripts while cleanly stripping:
+    - Left-margin wall-clock timestamps (`09:14:22  1  Q.`)
+    - Post-line-number timestamps (`1  09:14:22  Q.`)
+    - Right-margin column timestamps (`1  Q. Text...          09:14:22` or `09:14`)
+    - Speaker tags, Q/A markers, and multi-line parentheticals.
     """
     raw_lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
 
-    page_re = re.compile(r"^\s*(?:Page\s+)?(\d{1,4})\s*$", re.IGNORECASE)
+    # Detect right-margin timestamp column (if this transcript uses one)
+    right_col_anchor = detect_right_margin_column(raw_lines)
+    if right_col_anchor is not None:
+        print(f"Detected right-margin timestamp column at visual col ~{right_col_anchor}; stripping automatically.")
+
+    page_re = re.compile(
+        r"^\s*(?:\[?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp]\.?[Mm]\.?)?\]?\s+)?"
+        r"(?:Page\s+)?(\d{1,4})"
+        r"(?:\s+\[?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp]\.?[Mm]\.?)?\]?)?\s*$",
+        re.IGNORECASE,
+    )
 
     # Detect whether this transcript uses post-line-number HH:MM (without seconds) on most lines
     post_hhmm_hits = sum(
@@ -294,9 +378,7 @@ def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[Wor
     )
     use_post_hhmm = post_hhmm_hits > 25
 
-    # Pre-line timestamp (left of line number): can safely match both HH:MM:SS and HH:MM
     ts_pre = r"\[?\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*[AaPp]\.?[Mm]\.?)?\]?"
-    # Post-line timestamp (right of line number): matches HH:MM:SS (or HH:MM only if file-wide format)
     ts_post = (
         r"\[?\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*[AaPp]\.?[Mm]\.?)?\]?"
         if use_post_hhmm
@@ -307,13 +389,9 @@ def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[Wor
         rf"^(?P<indent>\s*)(?:(?P<ts1>{ts_pre})\s+)?(?P<lnum>\d{{1,2}})(?:\s+(?P<ts2>{ts_post}))?(?P<rest>\s+.*|\s*)$"
     )
 
-    # Matches any stray 6-digit HH:MM:SS wall-clock timestamp anywhere else on the line
     inline_hhmmss_re = re.compile(r"\[?\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?(?:\s*[AaPp]\.?[Mm]\.?)?\]?")
-
-    # Matches Q., A., Q, A (including standalone Q. / A. at end of line, and optional 'Q. (By Mr. Smith)')
     qa_re = re.compile(r"^(?:Q\.?|A\.?|QUESTION:?|ANSWER:?)(?:\s+|$)(.*)$", re.IGNORECASE)
 
-    # Matches court reporter speaker labels & colloquy headers
     speaker_re = re.compile(
         r"^\s*(?:(?:BY\s+)?(?:MR\.|MS\.|MRS\.|DR\.|ATTORNEY|COUNSEL)[A-Z\s\.\-']{1,35}|"
         r"THE\s+(?:WITNESS|VIDEOGRAPHER|COURT(?:\s+REPORTER)?|REPORTER|STENOGRAPHER|CLERK|INTERPRETER)|"
@@ -321,7 +399,6 @@ def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[Wor
         re.IGNORECASE,
     )
 
-    # Matches non-spoken reporter section headers like 'EXAMINATION', 'INDEX', 'MORNING SESSION'
     header_only_re = re.compile(
         r"^(?:(?:DIRECT|CROSS|REDIRECT|RECROSS|FURTHER)?\s*EXAMINATION(?:\s+BY.*)?|"
         r"(?:MORNING|AFTERNOON|EVENING)\s+SESSION|PROCEEDINGS|STIPULATIONS|APPEARANCES|INDEX)$",
@@ -347,8 +424,11 @@ def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[Wor
             continue
 
         # 1. Detect Page Header line (Temp = 'PG', LineNum = 0)
+        # Note: Only treat bare numbers as page headers if they aren't 1..25 left-indented blank lines
         m_page = page_re.match(stripped)
-        if m_page and int(m_page.group(1)) >= current_page:
+        has_explicit_page_word = "page" in stripped.lower()
+        leading_spaces = len(clean_raw) - len(clean_raw.lstrip(" \t"))
+        if m_page and int(m_page.group(1)) >= current_page and (has_explicit_page_word or leading_spaces >= 25 or int(m_page.group(1)) > 25):
             current_page = int(m_page.group(1))
             max_page = max(max_page, current_page)
             row_counter += 1
@@ -362,13 +442,13 @@ def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[Wor
                     redact=False,
                     timestamp=None,
                     temp="PG",
-                    text=clean_raw,
+                    text=f"{current_page:>69}",
                     native=None,
                 )
             )
             continue
 
-        # 2. Detect numbered line 1..25 (stripping pre- or post-line margin timestamps)
+        # 2. Detect numbered line 1..25 (stripping left or post-line margin timestamps)
         m_line = margin_line_re.match(clean_raw)
         if not m_line:
             continue
@@ -379,10 +459,20 @@ def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[Wor
 
         max_line_per_page = max(max_line_per_page, line_num)
         rest_raw = m_line.group("rest") or ""
-        content = rest_raw.strip()
 
-        # Build clean OnCue display text without margin wall-clock timestamps
-        display_text = f"{line_num:>12}{rest_raw}" if (m_line.group("ts1") or m_line.group("ts2")) else clean_raw
+        # 3. Strip right-margin column timestamp (if present on this line)
+        prefix_len = len(clean_raw) - len(rest_raw)
+        base_col = len(clean_raw[:prefix_len].expandtabs(8))
+        rest_clean, had_right_ts = strip_right_margin_timestamp(rest_raw, base_col, right_col_anchor)
+        content = rest_clean.strip()
+
+        # Build clean OnCue display text without left, post-line, or right-margin wall-clock timestamps
+        if m_line.group("ts1") or m_line.group("ts2"):
+            display_text = f"{line_num:>12}{rest_clean.rstrip()}"
+        elif had_right_ts:
+            display_text = f"{m_line.group('indent')}{line_num}{rest_clean.rstrip()}"
+        else:
+            display_text = clean_raw.rstrip()
 
         row_counter += 1
         main_rows.append(
@@ -403,7 +493,7 @@ def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[Wor
         if not content:
             continue
 
-        # 3. Remove any stray HH:MM:SS timestamps and stateful parentheticals
+        # 4. Remove any stray inline HH:MM:SS timestamps and stateful parentheticals
         spoken_candidate = inline_hhmmss_re.sub(" ", content)
         spoken_candidate, in_paren, paren_lines_open = strip_parentheticals_stateful(
             spoken_candidate, in_paren, paren_lines_open
@@ -412,16 +502,16 @@ def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[Wor
         if not spoken_candidate:
             continue
 
-        # 4. Skip pure reporter section headers (e.g., 'EXAMINATION')
+        # 5. Skip pure reporter section headers (e.g., 'EXAMINATION')
         if header_only_re.match(spoken_candidate):
             continue
 
-        # 5. Strip Speaker labels (e.g., 'THE VIDEOGRAPHER:', 'MR. SMITH:', 'BY MR. SMITH:')
+        # 6. Strip Speaker labels (e.g., 'THE VIDEOGRAPHER:', 'MR. SMITH:', 'BY MR. SMITH:')
         m_spk = speaker_re.match(spoken_candidate)
         if m_spk:
             spoken_candidate = m_spk.group(1).strip()
 
-        # 6. Strip Q. / A. markers (even if another speaker tag was stripped or Q. was followed by '(By Mr. X)')
+        # 7. Strip Q. / A. markers
         m_qa = qa_re.match(spoken_candidate)
         if m_qa:
             spoken_candidate = m_qa.group(1).strip()
@@ -432,7 +522,7 @@ def parse_deposition_for_oncue(file_path: Path) -> Tuple[List[MainRow], List[Wor
         if not spoken_candidate:
             continue
 
-        # 7. Expand spoken words for acoustic matching
+        # 8. Expand spoken words for acoustic matching
         for raw_w in spoken_candidate.split():
             subwords = expand_token_to_spoken_words(raw_w)
             if subwords:
@@ -609,6 +699,7 @@ def find_acoustic_start_anchor(
         anchor_w = word_tokens[final_tok_idx]
         print(
             f"      Anchor Locked ({best_score*100:.1f}% match)! "
+            f"Speech begins at Page {anchor_w.page_num}, Line {anchor_w.line_num} "
             f"(Word: '{anchor_w.raw_word}', Audio Offset: {audio_offset_sec:.2f}s)"
         )
         return final_tok_idx, audio_offset_sec
