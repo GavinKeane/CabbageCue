@@ -6,3 +6,4 @@
 !.gitignore
 !CabbageCue.*
 !/buildfiles/
+!/buildfiles/*.*
